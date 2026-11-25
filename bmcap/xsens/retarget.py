@@ -1,20 +1,8 @@
-#!/usr/bin/env python3
-"""
-Retarget Xsens MVN Network Streamer CSV output to SMPL-H parameters.
-
-Input is the long-format ``mvn_pose_segments.csv`` produced by
-``capture_xsens_mvn_udp.py``.  The default path follows public MVNX->SMPL
-retargeting practice: convert the Xsens world frame into the SMPL frame, map
-global segment orientations onto the SMPL/SMPL-H kinematic tree, then convert
-them into local pose parameters.
-"""
+"""Retarget Xsens MVN segment poses (decoded MXTP02 rows) to SMPL-H pose parameters."""
 
 from __future__ import annotations
 
-import argparse
 import csv
-import functools
-import inspect
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,8 +11,32 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
+from bmcap.rotations import (
+    clamp_twist_around_axis,
+    matmul3,
+    matrix_to_axis_angle,
+    matvec3,
+    normalize_vector,
+    quat_xyzw_to_rotmat,
+    relative_rotation_error_deg,
+    remove_twist_around_axis,
+    rotation_between_vectors,
+    rotvec_to_rotmat,
+)
+from bmcap.smplh import (
+    SMPL24_NAMES,
+    SMPL24_PARENTS,
+    SMPLH_52_NAMES,
+    body_model_rest_joints,
+    check_rotation_orthogonality,
+    create_body_model,
+    global_to_local_rotmats,
+    local_to_global_rotmats,
+    read_smplh_parents,
+    smplh_children,
+)
+from bmcap.utils import estimate_fps
 
-DEFAULT_BODY_MODEL = Path("../../datasets/smpl_models/smplh/neutral/model.npz")
 
 XSENS_ZUP_TO_SMPL = np.array(
     [
@@ -35,32 +47,6 @@ XSENS_ZUP_TO_SMPL = np.array(
     dtype=np.float32,
 )
 
-SMPL24_NAMES = [
-    "pelvis",
-    "left_hip",
-    "right_hip",
-    "spine1",
-    "left_knee",
-    "right_knee",
-    "spine2",
-    "left_ankle",
-    "right_ankle",
-    "spine3",
-    "left_foot",
-    "right_foot",
-    "neck",
-    "left_collar",
-    "right_collar",
-    "head",
-    "left_shoulder",
-    "right_shoulder",
-    "left_elbow",
-    "right_elbow",
-    "left_wrist",
-    "right_wrist",
-    "left_hand",
-    "right_hand",
-]
 
 LEFT_SHOULDER_IDX = SMPL24_NAMES.index("left_shoulder")
 RIGHT_SHOULDER_IDX = SMPL24_NAMES.index("right_shoulder")
@@ -69,90 +55,6 @@ RIGHT_ELBOW_IDX = SMPL24_NAMES.index("right_elbow")
 LEFT_WRIST_IDX = SMPL24_NAMES.index("left_wrist")
 RIGHT_WRIST_IDX = SMPL24_NAMES.index("right_wrist")
 
-SMPL24_PARENTS = np.array(
-    [
-        -1,
-        0,
-        0,
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        9,
-        9,
-        12,
-        13,
-        14,
-        16,
-        17,
-        18,
-        19,
-        20,
-        21,
-    ],
-    dtype=np.int64,
-)
-
-SMPLH_52_NAMES = [
-    "pelvis",
-    "left_hip",
-    "right_hip",
-    "spine1",
-    "left_knee",
-    "right_knee",
-    "spine2",
-    "left_ankle",
-    "right_ankle",
-    "spine3",
-    "left_foot",
-    "right_foot",
-    "neck",
-    "left_collar",
-    "right_collar",
-    "head",
-    "left_shoulder",
-    "right_shoulder",
-    "left_elbow",
-    "right_elbow",
-    "left_wrist",
-    "right_wrist",
-    "left_index1",
-    "left_index2",
-    "left_index3",
-    "left_middle1",
-    "left_middle2",
-    "left_middle3",
-    "left_pinky1",
-    "left_pinky2",
-    "left_pinky3",
-    "left_ring1",
-    "left_ring2",
-    "left_ring3",
-    "left_thumb1",
-    "left_thumb2",
-    "left_thumb3",
-    "right_index1",
-    "right_index2",
-    "right_index3",
-    "right_middle1",
-    "right_middle2",
-    "right_middle3",
-    "right_pinky1",
-    "right_pinky2",
-    "right_pinky3",
-    "right_ring1",
-    "right_ring2",
-    "right_ring3",
-    "right_thumb1",
-    "right_thumb2",
-    "right_thumb3",
-]
 
 MVN_BODY_TO_SMPL24 = {
     "pelvis": "Pelvis",
@@ -354,184 +256,7 @@ class HandRetargetCache:
     distal_segment_axes: Dict[str, Tuple[int, float]] = field(default_factory=dict)
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mvn-dir", type=Path, default=Path("output/xsens_mvn_udp/test04"))
-    parser.add_argument("--output", type=Path, default=Path("output/xsens_mvn_udp/test04_smplh.pt"))
-    parser.add_argument("--body-model", type=Path, default=DEFAULT_BODY_MODEL)
-    parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="cuda")
-    parser.add_argument("--max-frames", type=int, default=None)
-    parser.add_argument("--frame-stride", type=int, default=1)
-    parser.add_argument("--num-betas", type=int, default=16)
-    parser.add_argument(
-        "--arm-correction",
-        choices=["none", "xsens_ros2_plus90"],
-        default="none",
-        help="Arm segment post-rotation correction. Default keeps raw Xsens arm/hand segment frames.",
-    )
-    parser.add_argument(
-        "--arm-twist-filter",
-        choices=["none", "preserve_hand_global", "keep_measured_wrist"],
-        default="none",
-        help="Optional arm twist filter. Default exports raw local arm rotations.",
-    )
-    return parser.parse_args()
-
-
-def select_device(device_arg: str) -> torch.device:
-    if device_arg == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if device_arg == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA was requested but is not available.")
-    return torch.device(device_arg)
-
-
-def matmul3(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    return np.sum(np.expand_dims(a, axis=-1) * np.expand_dims(b, axis=-3), axis=-2)
-
-
-def matvec3(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    return np.sum(a * np.expand_dims(b, axis=-2), axis=-1)
-
-
-def det3(rotmats: np.ndarray) -> np.ndarray:
-    mats = np.asarray(rotmats)
-    return (
-        mats[..., 0, 0] * (mats[..., 1, 1] * mats[..., 2, 2] - mats[..., 1, 2] * mats[..., 2, 1])
-        - mats[..., 0, 1] * (mats[..., 1, 0] * mats[..., 2, 2] - mats[..., 1, 2] * mats[..., 2, 0])
-        + mats[..., 0, 2] * (mats[..., 1, 0] * mats[..., 2, 1] - mats[..., 1, 1] * mats[..., 2, 0])
-    )
-
-
-def quat_xyzw_to_rotmat(quats: np.ndarray) -> np.ndarray:
-    quats = np.asarray(quats, dtype=np.float64)
-    if quats.shape[-1] != 4:
-        raise ValueError(f"Expected quaternion shape [...,4], got {quats.shape}")
-    out_shape = quats.shape[:-1] + (3, 3)
-    flat = quats.reshape(-1, 4).copy()
-    norms = np.linalg.norm(flat, axis=1, keepdims=True)
-    if np.any(~np.isfinite(norms)) or np.any(norms < 1e-8):
-        raise ValueError("Invalid zero or non-finite quaternion")
-    flat /= norms
-
-    x = flat[:, 0]
-    y = flat[:, 1]
-    z = flat[:, 2]
-    w = flat[:, 3]
-    xx = x * x
-    yy = y * y
-    zz = z * z
-    xy = x * y
-    xz = x * z
-    yz = y * z
-    wx = w * x
-    wy = w * y
-    wz = w * z
-
-    rotmats = np.empty((flat.shape[0], 3, 3), dtype=np.float64)
-    rotmats[:, 0, 0] = 1.0 - 2.0 * (yy + zz)
-    rotmats[:, 0, 1] = 2.0 * (xy - wz)
-    rotmats[:, 0, 2] = 2.0 * (xz + wy)
-    rotmats[:, 1, 0] = 2.0 * (xy + wz)
-    rotmats[:, 1, 1] = 1.0 - 2.0 * (xx + zz)
-    rotmats[:, 1, 2] = 2.0 * (yz - wx)
-    rotmats[:, 2, 0] = 2.0 * (xz - wy)
-    rotmats[:, 2, 1] = 2.0 * (yz + wx)
-    rotmats[:, 2, 2] = 1.0 - 2.0 * (xx + yy)
-    return rotmats.astype(np.float32).reshape(out_shape)
-
-
-def rotmat_to_quat_xyzw(rotmats: np.ndarray) -> np.ndarray:
-    rotmats = np.asarray(rotmats, dtype=np.float64)
-    if rotmats.shape[-2:] != (3, 3):
-        raise ValueError(f"Expected rotation matrix shape [...,3,3], got {rotmats.shape}")
-    out_shape = rotmats.shape[:-2] + (4,)
-    mats = rotmats.reshape(-1, 3, 3)
-    quats = np.empty((mats.shape[0], 4), dtype=np.float64)
-
-    m00 = mats[:, 0, 0]
-    m01 = mats[:, 0, 1]
-    m02 = mats[:, 0, 2]
-    m10 = mats[:, 1, 0]
-    m11 = mats[:, 1, 1]
-    m12 = mats[:, 1, 2]
-    m20 = mats[:, 2, 0]
-    m21 = mats[:, 2, 1]
-    m22 = mats[:, 2, 2]
-    trace = m00 + m11 + m22
-
-    mask = trace > 0.0
-    s = np.sqrt(np.maximum(trace[mask] + 1.0, 0.0)) * 2.0
-    quats[mask, 3] = 0.25 * s
-    quats[mask, 0] = (m21[mask] - m12[mask]) / s
-    quats[mask, 1] = (m02[mask] - m20[mask]) / s
-    quats[mask, 2] = (m10[mask] - m01[mask]) / s
-
-    mask_x = ~mask & (m00 > m11) & (m00 > m22)
-    s = np.sqrt(np.maximum(1.0 + m00[mask_x] - m11[mask_x] - m22[mask_x], 0.0)) * 2.0
-    quats[mask_x, 3] = (m21[mask_x] - m12[mask_x]) / s
-    quats[mask_x, 0] = 0.25 * s
-    quats[mask_x, 1] = (m01[mask_x] + m10[mask_x]) / s
-    quats[mask_x, 2] = (m02[mask_x] + m20[mask_x]) / s
-
-    mask_y = ~mask & ~mask_x & (m11 > m22)
-    s = np.sqrt(np.maximum(1.0 + m11[mask_y] - m00[mask_y] - m22[mask_y], 0.0)) * 2.0
-    quats[mask_y, 3] = (m02[mask_y] - m20[mask_y]) / s
-    quats[mask_y, 0] = (m01[mask_y] + m10[mask_y]) / s
-    quats[mask_y, 1] = 0.25 * s
-    quats[mask_y, 2] = (m12[mask_y] + m21[mask_y]) / s
-
-    mask_z = ~mask & ~mask_x & ~mask_y
-    s = np.sqrt(np.maximum(1.0 + m22[mask_z] - m00[mask_z] - m11[mask_z], 0.0)) * 2.0
-    quats[mask_z, 3] = (m10[mask_z] - m01[mask_z]) / s
-    quats[mask_z, 0] = (m02[mask_z] + m20[mask_z]) / s
-    quats[mask_z, 1] = (m12[mask_z] + m21[mask_z]) / s
-    quats[mask_z, 2] = 0.25 * s
-
-    norms = np.linalg.norm(quats, axis=1, keepdims=True)
-    if np.any(~np.isfinite(norms)) or np.any(norms < 1e-8):
-        raise ValueError("Could not convert rotation matrix to a valid quaternion")
-    quats /= norms
-    return quats.astype(np.float32).reshape(out_shape)
-
-
-def rotvec_to_rotmat(rotvecs: np.ndarray) -> np.ndarray:
-    rotvecs = np.asarray(rotvecs, dtype=np.float64)
-    if rotvecs.shape[-1] != 3:
-        raise ValueError(f"Expected rotvec shape [...,3], got {rotvecs.shape}")
-    out_shape = rotvecs.shape[:-1] + (3, 3)
-    flat = rotvecs.reshape(-1, 3)
-    angles = np.linalg.norm(flat, axis=1)
-    rotmats = np.tile(np.eye(3, dtype=np.float64), (flat.shape[0], 1, 1))
-    valid = angles > 1e-8
-    if np.any(valid):
-        axes = flat[valid] / angles[valid, None]
-        x = axes[:, 0]
-        y = axes[:, 1]
-        z = axes[:, 2]
-        zeros = np.zeros_like(x)
-        k = np.stack(
-            [
-                zeros,
-                -z,
-                y,
-                z,
-                zeros,
-                -x,
-                -y,
-                x,
-                zeros,
-            ],
-            axis=1,
-        ).reshape(-1, 3, 3)
-        sin_angle = np.sin(angles[valid])[:, None, None]
-        cos_angle = np.cos(angles[valid])[:, None, None]
-        eye = np.eye(3, dtype=np.float64)[None, :, :]
-        rotmats[valid] = eye + sin_angle * k + (1.0 - cos_angle) * matmul3(k, k)
-    return rotmats.astype(np.float32).reshape(out_shape)
-
-
-def quat_wxyz_to_rotmat(row: Dict[str, str]) -> np.ndarray:
+def quat_wxyz_row_to_rotmat(row: Dict[str, str]) -> np.ndarray:
     quat_wxyz = np.array(
         [float(row["q_w"]), float(row["q_x"]), float(row["q_y"]), float(row["q_z"])],
         dtype=np.float64,
@@ -637,7 +362,7 @@ def load_mvn_pose_sequence(
             item_kind = row["item_kind"]
             item_name = row["item_name"]
             pose = SegmentPose(
-                rotmat=quat_wxyz_to_rotmat(row),
+                rotmat=quat_wxyz_row_to_rotmat(row),
                 pos_m=position_m_from_row(row),
                 coordinate_system=row.get("coordinate_system", ""),
             )
@@ -694,51 +419,6 @@ def validate_mvn_frames(frames: Sequence[FramePose]) -> None:
             )
 
 
-def global_to_local_rotmats(global_rotmats: np.ndarray, parents: np.ndarray) -> np.ndarray:
-    if global_rotmats.ndim != 4 or global_rotmats.shape[-2:] != (3, 3):
-        raise ValueError(f"Expected [T,J,3,3], got {global_rotmats.shape}")
-    local = np.zeros_like(global_rotmats, dtype=np.float32)
-    local[:, 0] = global_rotmats[:, 0]
-    for joint_idx in range(1, global_rotmats.shape[1]):
-        parent_idx = int(parents[joint_idx])
-        if parent_idx < 0:
-            local[:, joint_idx] = global_rotmats[:, joint_idx]
-        else:
-            local[:, joint_idx] = matmul3(
-                np.swapaxes(global_rotmats[:, parent_idx], -1, -2),
-                global_rotmats[:, joint_idx],
-            )
-    return local
-
-
-def local_to_global_rotmats(local_rotmats: np.ndarray, parents: np.ndarray) -> np.ndarray:
-    if local_rotmats.ndim != 4 or local_rotmats.shape[-2:] != (3, 3):
-        raise ValueError(f"Expected [T,J,3,3], got {local_rotmats.shape}")
-    global_rotmats = np.zeros_like(local_rotmats, dtype=np.float32)
-    global_rotmats[:, 0] = local_rotmats[:, 0]
-    for joint_idx in range(1, local_rotmats.shape[1]):
-        parent_idx = int(parents[joint_idx])
-        if parent_idx < 0:
-            global_rotmats[:, joint_idx] = local_rotmats[:, joint_idx]
-        else:
-            global_rotmats[:, joint_idx] = matmul3(
-                global_rotmats[:, parent_idx],
-                local_rotmats[:, joint_idx],
-            )
-    return global_rotmats
-
-
-def rotation_angles_deg(rotmats: np.ndarray) -> np.ndarray:
-    trace = np.trace(rotmats.reshape(-1, 3, 3), axis1=1, axis2=2)
-    cos_angle = np.clip((trace - 1.0) * 0.5, -1.0, 1.0)
-    return np.rad2deg(np.arccos(cos_angle)).reshape(rotmats.shape[:-2]).astype(np.float32)
-
-
-def relative_rotation_error_deg(reference: np.ndarray, estimate: np.ndarray) -> np.ndarray:
-    relative = matmul3(np.swapaxes(reference, -1, -2), estimate)
-    return rotation_angles_deg(relative)
-
-
 def summarize_angle_array(angles: np.ndarray) -> Dict[str, float]:
     if angles.size == 0:
         return {"median": 0.0, "p95": 0.0, "max": 0.0}
@@ -775,66 +455,6 @@ ARM_DIAGNOSTIC_JOINTS = (
 )
 
 
-
-def remove_twist_around_axis(rotmats: np.ndarray, axis: np.ndarray) -> np.ndarray:
-    axis = axis.astype(np.float32, copy=False)
-    axis_norm = float(np.linalg.norm(axis))
-    if axis_norm < 1e-8:
-        raise ValueError("Cannot remove twist around a zero-length axis")
-    axis = axis / axis_norm
-
-    flat_shape = rotmats.shape[:-2]
-    flat_rotmats = rotmats.reshape(-1, 3, 3)
-    quats = rotmat_to_quat_xyzw(flat_rotmats).reshape(-1, 4).astype(np.float64)
-    quat_vec = quats[:, :3]
-    quat_w = quats[:, 3:4]
-    twist_vec = np.sum(quat_vec * axis[None, :], axis=1, keepdims=True) * axis[None, :]
-    twist_quats = np.concatenate([twist_vec, quat_w], axis=1)
-    twist_norms = np.linalg.norm(twist_quats, axis=1, keepdims=True)
-    valid = twist_norms[:, 0] > 1e-8
-    twist_quats[valid] /= twist_norms[valid]
-    twist_quats[~valid] = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
-
-    twist_rotmats = quat_xyzw_to_rotmat(twist_quats).reshape(-1, 3, 3)
-    swing = matmul3(flat_rotmats, np.swapaxes(twist_rotmats, -1, -2))
-    return swing.astype(np.float32).reshape(flat_shape + (3, 3))
-
-
-def clamp_twist_around_axis(rotmats: np.ndarray, axis: np.ndarray, max_angle_deg: float) -> np.ndarray:
-    axis = axis.astype(np.float32, copy=False)
-    axis_norm = float(np.linalg.norm(axis))
-    if axis_norm < 1e-8:
-        raise ValueError("Cannot clamp twist around a zero-length axis")
-    axis = axis / axis_norm
-
-    flat_shape = rotmats.shape[:-2]
-    flat_rotmats = rotmats.reshape(-1, 3, 3)
-    quats = rotmat_to_quat_xyzw(flat_rotmats).reshape(-1, 4).astype(np.float64)
-    flip = quats[:, 3] < 0.0
-    quats[flip] *= -1.0
-    quat_vec = quats[:, :3]
-    quat_w = quats[:, 3:4]
-    signed_axis_part = np.sum(quat_vec * axis[None, :], axis=1)
-    twist_vec = signed_axis_part[:, None] * axis[None, :]
-    twist_quats = np.concatenate([twist_vec, quat_w], axis=1)
-    twist_norms = np.linalg.norm(twist_quats, axis=1, keepdims=True)
-    valid = twist_norms[:, 0] > 1e-8
-    twist_quats[valid] /= twist_norms[valid]
-    twist_quats[~valid] = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
-
-    signed_angles = 2.0 * np.arctan2(
-        np.sum(twist_quats[:, :3] * axis[None, :], axis=1),
-        twist_quats[:, 3],
-    )
-    signed_angles = (signed_angles + np.pi) % (2.0 * np.pi) - np.pi
-    limit = np.deg2rad(max_angle_deg)
-    clipped_angles = np.clip(signed_angles, -limit, limit)
-    twist_rotmats = quat_xyzw_to_rotmat(twist_quats).reshape(-1, 3, 3)
-    swing = matmul3(flat_rotmats, np.swapaxes(twist_rotmats, -1, -2))
-    clipped_twist = rotvec_to_rotmat(clipped_angles[:, None] * axis[None, :]).reshape(-1, 3, 3)
-    return matmul3(swing, clipped_twist).astype(np.float32).reshape(flat_shape + (3, 3))
-
-
 def rest_bone_axis(rest_joints: np.ndarray, start_idx: int, end_idx: int) -> np.ndarray:
     if rest_joints.shape[0] <= max(start_idx, end_idx):
         raise ValueError(
@@ -845,14 +465,6 @@ def rest_bone_axis(rest_joints: np.ndarray, start_idx: int, end_idx: int) -> np.
     if axis_norm < 1e-8:
         raise ValueError(f"Zero-length rest bone between joints {start_idx} and {end_idx}")
     return (axis / axis_norm).astype(np.float32)
-
-
-def smplh_children(parents: np.ndarray) -> Dict[int, List[int]]:
-    children: Dict[int, List[int]] = {}
-    for idx, parent_idx in enumerate(parents):
-        if int(parent_idx) >= 0:
-            children.setdefault(int(parent_idx), []).append(idx)
-    return children
 
 
 def smplh_rest_axis_for_joint(
@@ -879,60 +491,6 @@ def build_hand_retarget_cache(smplh_parents: np.ndarray, rest_joints: np.ndarray
     return HandRetargetCache(
         rest_axes=rest_axes,
     )
-
-
-def normalize_vector(vector: np.ndarray, name: str) -> np.ndarray:
-    vector = vector.astype(np.float32, copy=False)
-    norm = float(np.linalg.norm(vector))
-    if norm < 1e-8:
-        raise ValueError(f"Cannot normalize zero-length vector for {name}")
-    return (vector / norm).astype(np.float32)
-
-
-def axis_angle_rotmat_rad(axis: np.ndarray, angle_rad: float) -> np.ndarray:
-    axis = normalize_vector(axis, "axis-angle axis")
-    x, y, z = axis.astype(np.float64)
-    k = np.array(
-        [
-            [0.0, -z, y],
-            [z, 0.0, -x],
-            [-y, x, 0.0],
-        ],
-        dtype=np.float64,
-    )
-    sin_angle = np.sin(angle_rad)
-    cos_angle = np.cos(angle_rad)
-    return (np.eye(3, dtype=np.float64) + sin_angle * k + (1.0 - cos_angle) * matmul3(k, k)).astype(np.float32)
-
-
-def rotation_between_vectors(source: np.ndarray, target: np.ndarray) -> np.ndarray:
-    source = normalize_vector(source, "rotation source")
-    target = normalize_vector(target, "rotation target")
-    cross = np.cross(source, target).astype(np.float64)
-    cross_norm = float(np.linalg.norm(cross))
-    dot = float(np.clip(np.sum(source * target), -1.0, 1.0))
-    if cross_norm < 1e-8:
-        if dot > 0.0:
-            return np.eye(3, dtype=np.float32)
-        fallback = np.array([1.0, 0.0, 0.0], dtype=np.float32)
-        if abs(float(np.sum(source * fallback))) > 0.9:
-            fallback = np.array([0.0, 1.0, 0.0], dtype=np.float32)
-        axis = normalize_vector(np.cross(source, fallback), "antiparallel rotation axis")
-        return axis_angle_rotmat_rad(axis, np.pi)
-    x, y, z = cross
-    k = np.array(
-        [
-            [0.0, -z, y],
-            [z, 0.0, -x],
-            [-y, x, 0.0],
-        ],
-        dtype=np.float64,
-    )
-    return (
-        np.eye(3, dtype=np.float64)
-        + k
-        + matmul3(k, k) * ((1.0 - dot) / (cross_norm * cross_norm))
-    ).astype(np.float32)
 
 
 def remove_arm_twist_keep_measured_wrists(
@@ -1009,48 +567,6 @@ def remove_arm_twist_preserve_measured_hand_global(
             global_rotmats[:, wrist_idx],
         )
     return adjusted.astype(np.float32)
-
-
-def matrix_to_axis_angle(rotmats: np.ndarray) -> np.ndarray:
-    if rotmats.shape[-2:] != (3, 3):
-        raise ValueError(f"Expected rotation matrix shape [...,3,3], got {rotmats.shape}")
-    quats = rotmat_to_quat_xyzw(rotmats).reshape(-1, 4).astype(np.float64)
-    flip = quats[:, 3] < 0.0
-    quats[flip] *= -1.0
-    quat_vec = quats[:, :3]
-    quat_w = np.clip(quats[:, 3], -1.0, 1.0)
-    sin_half = np.linalg.norm(quat_vec, axis=1)
-    angles = 2.0 * np.arctan2(sin_half, quat_w)
-    rotvecs = np.zeros_like(quat_vec)
-    valid = sin_half > 1e-8
-    rotvecs[valid] = quat_vec[valid] * (angles[valid] / sin_half[valid])[:, None]
-    rotvecs[~valid] = 2.0 * quat_vec[~valid]
-    return rotvecs.astype(np.float32).reshape(rotmats.shape[:-2] + (3,))
-
-
-def read_smplh_parents(body_model_path: Path) -> np.ndarray:
-    data = np.load(body_model_path, allow_pickle=True)
-    if "kintree_table" not in data.files:
-        raise ValueError(f"{body_model_path} does not contain kintree_table")
-    kintree = np.asarray(data["kintree_table"], dtype=np.int64)
-    if kintree.ndim != 2 or kintree.shape[0] != 2:
-        raise ValueError(f"Expected kintree_table [2,J], got {kintree.shape}")
-    parent_ids = kintree[0]
-    child_ids = kintree[1]
-    id_to_index = {int(joint_id): idx for idx, joint_id in enumerate(child_ids)}
-    parents = np.full(child_ids.shape[0], -1, dtype=np.int64)
-    for idx, parent_id in enumerate(parent_ids):
-        if idx == 0:
-            continue
-        parent_idx = id_to_index.get(int(parent_id))
-        if parent_idx is None and 0 <= int(parent_id) < child_ids.shape[0]:
-            parent_idx = int(parent_id)
-        if parent_idx is None:
-            raise ValueError(f"Could not resolve SMPL-H parent id {int(parent_id)} for joint index {idx}")
-        parents[idx] = parent_idx
-    if parents.shape[0] < 52:
-        raise ValueError(f"Expected SMPL-H kintree with at least 52 joints, got {parents.shape[0]}")
-    return parents[:52]
 
 
 def build_smpl24_global_rotmats(frames: Sequence[FramePose], arm_correction: str) -> np.ndarray:
@@ -1293,166 +809,6 @@ def compute_trans_from_pelvis(
     return (pelvis_pos - rotated_rest_root).astype(np.float32)
 
 
-def instantiate_body_model(BodyModel, body_model_path: Path, num_betas: int):
-    patch_human_body_prior_lbs_dtype_compat()
-    model_path = str(body_model_path)
-    model_type = "smplh"
-    attempts = [
-        lambda: BodyModel(bm_fname=model_path, num_betas=num_betas),
-        lambda: BodyModel(model_path=model_path, num_betas=num_betas),
-        lambda: BodyModel(model_fname=model_path, num_betas=num_betas),
-        lambda: BodyModel(model_path, num_betas=num_betas),
-        lambda: BodyModel(model_path, model_type=model_type, num_betas=num_betas),
-        lambda: BodyModel(model_path, model_type, num_betas=num_betas),
-        lambda: BodyModel(bm_fname=model_path),
-        lambda: BodyModel(model_path=model_path),
-        lambda: BodyModel(model_fname=model_path),
-        lambda: BodyModel(model_path, model_type=model_type),
-        lambda: BodyModel(model_path, model_type),
-        lambda: BodyModel(model_path),
-    ]
-    errors: List[str] = []
-    for build in attempts:
-        try:
-            return build()
-        except TypeError as exc:
-            errors.append(str(exc))
-    raise TypeError(
-        "Could not construct human_body_prior BodyModel with this installation. "
-        "Tried bm_fname/model_path/model_fname/positional+model_type variants. Last errors: "
-        + " | ".join(errors[-3:])
-    )
-
-
-def patch_human_body_prior_lbs_dtype_compat() -> None:
-    """Allow human_body_prior 0.8.x to run with smplx.lbs variants lacking dtype."""
-    try:
-        import human_body_prior.body_model.body_model as body_model_module
-    except ImportError:
-        return
-
-    lbs_fn = getattr(body_model_module, "lbs", None)
-    if lbs_fn is None:
-        return
-    try:
-        signature = inspect.signature(lbs_fn)
-    except (TypeError, ValueError):
-        return
-    if "dtype" in signature.parameters or getattr(lbs_fn, "_accepts_ignored_dtype", False):
-        return
-
-    @functools.wraps(lbs_fn)
-    def lbs_accepting_ignored_dtype(*args, dtype=None, **kwargs):
-        return lbs_fn(*args, **kwargs)
-
-    lbs_accepting_ignored_dtype._accepts_ignored_dtype = True
-    body_model_module.lbs = lbs_accepting_ignored_dtype
-
-
-def create_body_model(body_model_path: Path, num_betas: int, device: torch.device):
-    from human_body_prior.body_model.body_model import BodyModel
-
-    if not body_model_path.exists():
-        raise FileNotFoundError(f"SMPL-H body model not found: {body_model_path}")
-    model = instantiate_body_model(BodyModel, body_model_path, num_betas)
-    model = model.to(device)
-    model.eval()
-    return model
-
-
-def call_body_model(
-    body_model,
-    *,
-    pose_body: torch.Tensor,
-    pose_hand: torch.Tensor,
-    betas: torch.Tensor,
-    root_orient: torch.Tensor,
-    trans: torch.Tensor,
-):
-    attempts = [
-        lambda: body_model(
-            pose_body=pose_body,
-            pose_hand=pose_hand,
-            betas=betas,
-            root_orient=root_orient,
-            trans=trans,
-        ),
-        lambda: body_model(
-            body_pose=pose_body,
-            left_hand_pose=pose_hand[:, :45],
-            right_hand_pose=pose_hand[:, 45:90],
-            betas=betas,
-            global_orient=root_orient,
-            transl=trans,
-            return_verts=True,
-        ),
-    ]
-    errors: List[str] = []
-    for build in attempts:
-        try:
-            return build()
-        except TypeError as exc:
-            errors.append(str(exc))
-    raise TypeError(
-        "Could not call BodyModel forward with human_body_prior or SMPLX-style arguments. "
-        "Last errors: "
-        + " | ".join(errors[-2:])
-    )
-
-
-def body_model_output_tensor(output, *names: str) -> torch.Tensor:
-    for name in names:
-        if hasattr(output, name):
-            value = getattr(output, name)
-            if value is not None:
-                return value
-        if isinstance(output, dict) and output.get(name) is not None:
-            return output[name]
-    raise AttributeError(f"BodyModel output is missing expected tensor field(s): {', '.join(names)}")
-
-
-def body_model_rest_root(body_model, num_betas: int, device: torch.device) -> np.ndarray:
-    return body_model_rest_joints(body_model, num_betas, device)[0]
-
-
-def body_model_rest_joints(body_model, num_betas: int, device: torch.device) -> np.ndarray:
-    with torch.no_grad():
-        out = call_body_model(
-            body_model,
-            pose_body=torch.zeros(1, 63, dtype=torch.float32, device=device),
-            pose_hand=torch.zeros(1, 90, dtype=torch.float32, device=device),
-            betas=torch.zeros(1, num_betas, dtype=torch.float32, device=device),
-            root_orient=torch.zeros(1, 3, dtype=torch.float32, device=device),
-            trans=torch.zeros(1, 3, dtype=torch.float32, device=device),
-        )
-    return body_model_output_tensor(out, "Jtr", "joints")[0].detach().cpu().numpy().astype(np.float32)
-
-
-def estimate_fps(time_code_ms: np.ndarray) -> float:
-    if len(time_code_ms) < 2:
-        return 0.0
-    diffs = np.diff(time_code_ms.astype(np.float64)) / 1000.0
-    diffs = diffs[(diffs > 0) & (diffs < 1.0)]
-    if diffs.size == 0:
-        return 0.0
-    return float(1.0 / np.median(diffs))
-
-
-def check_rotation_orthogonality(name: str, rotmats: np.ndarray, atol: float = 1e-3) -> None:
-    eye = np.eye(3, dtype=np.float32)
-    err = np.max(np.abs(matmul3(np.swapaxes(rotmats, -1, -2), rotmats) - eye))
-    det_values = det3(rotmats.reshape(-1, 3, 3))
-    det_min = float(np.min(det_values))
-    det_max = float(np.max(det_values))
-    if err > atol or det_min < 1.0 - atol or det_max > 1.0 + atol:
-        raise ValueError(
-            f"{name} rotation check failed: orthogonality max error={err:.6g}, "
-            f"det range=({det_min:.6g}, {det_max:.6g})"
-        )
-
-
-
-
 def retarget_sequence(
     sequence: MvnSequence,
     body_model_path: Path,
@@ -1580,11 +936,6 @@ def retarget_sequence(
     }
 
 
-def save_pt(data: Dict[str, object], output: Path) -> None:
-    output.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(data, output)
-
-
 def print_summary(data: Dict[str, object], output: Path) -> None:
     pose = data["pose"]
     trans = data["trans"]
@@ -1608,30 +959,3 @@ def print_summary(data: Dict[str, object], output: Path) -> None:
         "[NOTE] Fixed path: Xsens Z-up -> SMPL, MVNX body mapping, MVN position-chain "
         "shifted finger swing, stable thumb/finger distal axes, and raw arm/hand body segment frames by default."
     )
-
-
-def main() -> None:
-    args = parse_args()
-    device = select_device(args.device)
-    config = RetargetConfig(
-        arm_correction=args.arm_correction,
-        arm_twist_filter=args.arm_twist_filter,
-    )
-    sequence = load_mvn_pose_sequence(
-        mvn_dir=args.mvn_dir,
-        frame_stride=args.frame_stride,
-        max_frames=args.max_frames,
-    )
-    data = retarget_sequence(
-        sequence=sequence,
-        body_model_path=args.body_model,
-        num_betas=args.num_betas,
-        device=device,
-        config=config,
-    )
-    save_pt(data, args.output)
-    print_summary(data, args.output)
-
-
-if __name__ == "__main__":
-    main()

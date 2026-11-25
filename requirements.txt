@@ -1,16 +1,18 @@
-# Required dependencies for run_dual_sensor_sage.py
-
-# Core numerical computing
+# Core
 numpy>=1.20.0
+scipy>=1.9
+torch>=1.12
 
-# Serial communication (M1616M pressure sensor, TB100 IMU)
+# SMPL-H body model (Xsens / MANUS retargeting, IMUHOI conversion)
+human_body_prior
+
+# Realtime capture: serial sensors (M1616M pressure mat, TB100 racket IMU) and Qt viewer
 pyserial>=3.5
-
-# GUI and visualization
 pyqtgraph>=0.13.0
 PyQt5>=5.15.0
+PyOpenGL>=3.1.6
 
-# Optional: OpenGL for 3D visualization (required for IMU 3D view)
-# Uncomment if you need 3D racket model rendering
-# PyOpenGL>=3.1.6
-# PyOpenGL_accelerate>=3.1.3
+# Offline tools (optional)
+# aitviewer        # scripts/view_smplh.py, manus_to_smplh.py --visualize
+# pytorch3d        # scripts/to_imuhoi.py convert / slice
+# pandas           # legacy/noitom/fit_noitom_smplh.py

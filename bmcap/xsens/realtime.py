@@ -1,11 +1,7 @@
-#!/usr/bin/env python3
-"""
-Capture Xsens MVN UDP pose packets, retarget them to SMPL-H in realtime, and
-optionally show the latest SMPL-H mesh with pyqtgraph.
+"""Realtime Xsens pipeline: UDP capture thread -> SMPL-H retarget thread -> periodic .pt checkpoints.
 
-The original CSV files are still written by the same decoder used in
-capture_xsens_mvn_udp.py.  The realtime path consumes decoded MXTP02 pose rows
-directly in memory so it does not need to poll the CSV file.
+Raw MVN CSV files are written by bmcap.xsens.mvn_udp; the retarget thread consumes decoded
+pose rows directly from memory.
 """
 
 from __future__ import annotations
@@ -14,7 +10,6 @@ import argparse
 import os
 import platform
 import queue
-import signal
 import threading
 import time
 from collections import Counter
@@ -26,42 +21,43 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
-import capture_xsens_mvn_udp as mvn_udp
-from xsens_mvn_csv_to_smplh import (
-    DEFAULT_BODY_MODEL,
+from bmcap.rotations import matrix_to_axis_angle
+from bmcap.smplh import (
+    SMPL24_NAMES,
+    SMPLH_52_NAMES,
+    body_model_output_tensor,
+    body_model_rest_joints,
+    call_body_model,
+    check_rotation_orthogonality,
+    create_body_model,
+    global_to_local_rotmats,
+    local_to_global_rotmats,
+    read_smplh_parents,
+)
+from bmcap.timeline import TimelineBuffer, TimelineItem
+from bmcap.utils import estimate_fps, select_device
+from bmcap.xsens.retarget import (
     FINGER_DISTAL_AXIS_SEGMENTS,
     FINGER_SWING_POSITION_PAIRS,
+    FramePose,
     HAND_JOINT_MVN_PAIRS,
     HAND_MVN_TO_SMPLH,
     MVN_BODY_TO_SMPL24,
-    SMPL24_NAMES,
-    SMPLH_52_NAMES,
-    THUMB_SWING_POSITION_PAIRS,
-    WRIST_TWIST_LIMIT_DEG,
-    FramePose,
     RetargetConfig,
     SegmentPose,
-    body_model_output_tensor,
-    body_model_rest_joints,
-    build_smpl24_global_rotmats,
+    THUMB_SWING_POSITION_PAIRS,
+    WRIST_TWIST_LIMIT_DEG,
     build_hand_retarget_cache,
+    build_smpl24_global_rotmats,
     build_smplh_global_rotmats,
-    call_body_model,
-    check_rotation_orthogonality,
     compute_trans_from_pelvis,
-    create_body_model,
-    estimate_fps,
-    global_to_local_rotmats,
-    local_to_global_rotmats,
-    matrix_to_axis_angle,
     position_m_from_row,
-    quat_wxyz_to_rotmat,
-    read_smplh_parents,
+    quat_wxyz_row_to_rotmat,
     remove_arm_twist_keep_measured_wrists,
     remove_arm_twist_preserve_measured_hand_global,
-    select_device,
     validate_mvn_frames,
 )
+from bmcap.xsens import mvn_udp
 
 
 @dataclass
@@ -245,7 +241,7 @@ class RealtimeSmplhRetargeter:
             "thumb_swing_position_pairs": dict(THUMB_SWING_POSITION_PAIRS),
             "thumb_distal_axis_mode": "first_frame_locked_segment_local_axis",
             "notes": (
-                "Realtime Xsens UDP retargeting. CSV rows are written by capture_xsens_mvn_udp.py; "
+                "Realtime Xsens UDP retargeting. CSV rows are written by bmcap.xsens.mvn_udp; "
                 "SMPL-H pose/trans are accumulated in memory and checkpointed periodically. "
                 "Hand retargeting uses shifted MVN position-chain swing directions for proximal "
                 "and middle finger joints, first-frame locked distal segment local axes for finger tips, and distal "
@@ -320,56 +316,6 @@ class SmplhPtAccumulator:
         os.replace(str(tmp_output), str(output))
 
 
-def parse_args() -> argparse.Namespace:
-    default_output_dir = Path("output/xsens_mvn_udp") / datetime.now().strftime("%Y%m%d_%H%M%S_realtime")
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bind-ip", default="0.0.0.0", help="Local interface to bind.")
-    parser.add_argument("--port", type=int, default=mvn_udp.DEFAULT_PORT, help="UDP port from MVN.")
-    parser.add_argument("--output-dir", type=Path, default=default_output_dir)
-    parser.add_argument("--pt-output", type=Path, default=None)
-    parser.add_argument("--accept-from", default=None, help="Optional sender IP filter.")
-    parser.add_argument("--duration-s", type=float, default=None, help="Stop after this many seconds.")
-    parser.add_argument("--max-packets", type=int, default=None, help="Stop after this many UDP packets.")
-    parser.add_argument("--max-samples", type=int, default=None, help="Stop after this many decoded samples.")
-    parser.add_argument("--socket-buffer-bytes", type=int, default=4 * 1024 * 1024)
-    parser.add_argument("--recv-bytes", type=int, default=65535)
-    parser.add_argument("--pending-timeout-s", type=float, default=1.0)
-    parser.add_argument("--flush-every", type=int, default=100)
-    parser.add_argument("--print-every", type=int, default=100)
-    parser.add_argument("--clock-sync-interval-s", type=float, default=5.0)
-    parser.add_argument("--segment-id-base", choices=["auto", "zero", "one"], default="auto")
-    parser.add_argument("--body-model", type=Path, default=DEFAULT_BODY_MODEL)
-    parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="cpu")
-    parser.add_argument("--num-betas", type=int, default=16)
-    parser.add_argument(
-        "--arm-correction",
-        choices=["none", "xsens_ros2_plus90"],
-        default="none",
-        help="Arm segment post-rotation correction. Default keeps raw Xsens arm/hand segment frames.",
-    )
-    parser.add_argument(
-        "--arm-twist-filter",
-        choices=["none", "preserve_hand_global", "keep_measured_wrist"],
-        default="none",
-        help="Optional arm twist filter. Default exports raw local arm rotations.",
-    )
-    parser.add_argument("--viewer", choices=["pyqtgraph", "none"], default="pyqtgraph")
-    parser.add_argument("--display-fps", type=float, default=30.0)
-    parser.add_argument("--pt-checkpoint-every-s", type=float, default=5.0)
-    parser.add_argument("--pt-checkpoint-every-frames", type=int, default=0)
-    parser.add_argument("--retarget-queue-size", type=int, default=1024)
-    parser.add_argument(
-        "--keep-stale-retarget-frames",
-        action="store_true",
-        help=(
-            "Process every queued pose frame in viewer mode. By default, viewer mode drops stale queued "
-            "frames to keep visual latency low; the raw MVN CSV is still saved completely."
-        ),
-    )
-    parser.add_argument("--status-every-s", type=float, default=1.0)
-    return parser.parse_args()
-
-
 def frame_from_pose_rows(rows: Sequence[Dict[str, object]]) -> FramePose:
     if not rows:
         raise ValueError("empty pose rows")
@@ -389,7 +335,7 @@ def frame_from_pose_rows(rows: Sequence[Dict[str, object]]) -> FramePose:
         item_kind = str(row.get("item_kind", ""))
         item_name = str(row.get("item_name", ""))
         pose = SegmentPose(
-            rotmat=quat_wxyz_to_rotmat(row),
+            rotmat=quat_wxyz_row_to_rotmat(row),
             pos_m=position_m_from_row(row),
             coordinate_system=str(row.get("coordinate_system", "")),
         )
@@ -409,109 +355,6 @@ def host_timestamps_from_pose_rows(rows: Sequence[Dict[str, object]]) -> Tuple[f
     wall_raw = first.get("host_wall_ts_s", first.get("recv_time_s", "nan"))
     perf_raw = first.get("host_perf_ts_s", "nan")
     return float(wall_raw), float(perf_raw)
-
-
-def smplh_vertices_to_pyqtgraph(vertices: np.ndarray) -> np.ndarray:
-    display_vertices = np.empty_like(vertices)
-    display_vertices[..., 0] = vertices[..., 0]
-    display_vertices[..., 1] = -vertices[..., 2]
-    display_vertices[..., 2] = vertices[..., 1]
-    return display_vertices
-
-
-def make_balanced_body_shader():
-    """Return a camera-relative shader with enough fill light for dark poses."""
-    from pyqtgraph.opengl.shaders import FragmentShader, ShaderProgram, VertexShader
-
-    return ShaderProgram(
-        "balanced_body",
-        [
-            VertexShader(
-                """
-                uniform mat4 u_mvp;
-                uniform mat3 u_normal;
-                attribute vec4 a_position;
-                attribute vec3 a_normal;
-                attribute vec4 a_color;
-                varying vec4 v_color;
-                varying vec3 v_normal;
-                void main() {
-                    v_normal = normalize(u_normal * a_normal);
-                    v_color = a_color;
-                    gl_Position = u_mvp * a_position;
-                }
-                """
-            ),
-            FragmentShader(
-                """
-                #ifdef GL_ES
-                precision mediump float;
-                #endif
-                varying vec4 v_color;
-                varying vec3 v_normal;
-                void main() {
-                    vec3 n = normalize(v_normal);
-                    float key = abs(dot(n, normalize(vec3(-0.4, -0.6, 0.7))));
-                    float fill = abs(dot(n, normalize(vec3(0.7, 0.2, 0.4))));
-                    float brightness = 0.48 + 0.38 * key + 0.14 * fill;
-                    gl_FragColor = vec4(v_color.rgb * brightness, v_color.a);
-                }
-                """
-            ),
-        ],
-    )
-
-
-def make_checkerboard_floor(
-    gl,
-    *,
-    size: float = 4.0,
-    tile_size: float = 0.5,
-    z: float = -0.005,
-):
-    """Build an opaque, unlit checkerboard centered on the world origin."""
-    tile_count = max(2, int(round(size / tile_size)))
-    actual_size = tile_count * tile_size
-    start = -0.5 * actual_size
-    vertices: List[List[float]] = []
-    faces: List[List[int]] = []
-    face_colors: List[Tuple[float, float, float, float]] = []
-    colors = (
-        (0.20, 0.23, 0.27, 1.0),
-        (0.46, 0.50, 0.54, 1.0),
-    )
-
-    for row in range(tile_count):
-        for col in range(tile_count):
-            x0 = start + col * tile_size
-            x1 = x0 + tile_size
-            y0 = start + row * tile_size
-            y1 = y0 + tile_size
-            base = len(vertices)
-            vertices.extend(
-                [
-                    [x0, y0, z],
-                    [x1, y0, z],
-                    [x1, y1, z],
-                    [x0, y1, z],
-                ]
-            )
-            faces.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]])
-            color = colors[(row + col) % 2]
-            face_colors.extend([color, color])
-
-    floor = gl.GLMeshItem(
-        vertexes=np.asarray(vertices, dtype=np.float32),
-        faces=np.asarray(faces, dtype=np.uint32),
-        faceColors=np.asarray(face_colors, dtype=np.float32),
-        smooth=False,
-        computeNormals=False,
-        drawEdges=False,
-        drawFaces=True,
-        shader=None,
-    )
-    floor.setGLOptions("opaque")
-    return floor
 
 
 def windows_udp_destination_hint() -> str:
@@ -740,113 +583,6 @@ def capture_worker(
         stop_event.set()
 
 
-def run_headless(
-    args: argparse.Namespace,
-    pose_queue: "queue.Queue[List[Dict[str, object]]]",
-    stop_event: threading.Event,
-    state: SharedRealtimeState,
-    capture_thread: threading.Thread,
-    retarget_thread: threading.Thread,
-    start_s: float,
-) -> None:
-    last_print = 0.0
-    while capture_thread.is_alive() or retarget_thread.is_alive():
-        now_s = time.monotonic()
-        if now_s - last_print >= args.status_every_s:
-            print("[REALTIME] " + " | ".join(make_status_lines(state, pose_queue, start_s)), flush=True)
-            last_print = now_s
-        time.sleep(0.05)
-
-
-def run_pyqtgraph_viewer(
-    args: argparse.Namespace,
-    retargeter: RealtimeSmplhRetargeter,
-    pose_queue: "queue.Queue[List[Dict[str, object]]]",
-    stop_event: threading.Event,
-    state: SharedRealtimeState,
-    retarget_thread: threading.Thread,
-    start_s: float,
-) -> None:
-    import pyqtgraph as pg
-    import pyqtgraph.opengl as gl
-    from pyqtgraph.Qt import QtCore, QtWidgets
-
-    class StableGLViewWidget(gl.GLViewWidget):
-        @staticmethod
-        def _event_pos(event):
-            return event.position() if hasattr(event, "position") else event.localPos()
-
-        def mousePressEvent(self, event):
-            self.mousePos = self._event_pos(event)
-            event.accept()
-
-        def mouseReleaseEvent(self, event):
-            if hasattr(self, "mousePos"):
-                del self.mousePos
-            event.accept()
-
-    pg.setConfigOptions(antialias=False, useOpenGL=True)
-    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    app.aboutToQuit.connect(stop_event.set)
-
-    win = QtWidgets.QWidget()
-    win.setWindowTitle("Realtime Xsens MVN -> SMPL-H")
-    layout = QtWidgets.QVBoxLayout(win)
-    view = StableGLViewWidget()
-    view.setBackgroundColor("#20262d")
-    view.opts["distance"] = 3.0
-    view.opts["elevation"] = 15.0
-    view.opts["azimuth"] = -65.0
-    layout.addWidget(view, stretch=1)
-
-    view.addItem(make_checkerboard_floor(gl))
-    body_shader = make_balanced_body_shader()
-
-    label = QtWidgets.QLabel("Waiting for Xsens MVN UDP pose packets...")
-    label.setStyleSheet("font-family: Consolas, monospace; font-size: 12px;")
-    layout.addWidget(label)
-
-    timer = QtCore.QTimer()
-    timer.setInterval(max(1, int(1000.0 / max(1.0, args.display_fps))))
-    try:
-        timer.setTimerType(QtCore.Qt.PreciseTimer)
-    except Exception:
-        pass
-
-    mesh_item = {"item": None, "sample_counter": None}
-
-    def tick() -> None:
-        with state.lock:
-            vertices = None if state.latest_vertices is None else state.latest_vertices.copy()
-            sample_counter = state.latest_vertices_sample_counter
-        if vertices is not None and sample_counter != mesh_item["sample_counter"]:
-            display_vertices = smplh_vertices_to_pyqtgraph(vertices)
-            if mesh_item["item"] is None:
-                mesh_item["item"] = gl.GLMeshItem(
-                    vertexes=display_vertices,
-                    faces=retargeter.faces,
-                    color=(0.26, 0.68, 0.96, 1.0),
-                    smooth=True,
-                    drawEdges=False,
-                    drawFaces=True,
-                    shader=body_shader,
-                )
-                view.addItem(mesh_item["item"])
-            else:
-                mesh_item["item"].setMeshData(vertexes=display_vertices, faces=retargeter.faces)
-            mesh_item["sample_counter"] = sample_counter
-
-        label.setText("\n".join(make_status_lines(state, pose_queue, start_s)))
-        if stop_event.is_set() and not retarget_thread.is_alive():
-            app.quit()
-
-    timer.timeout.connect(tick)
-    timer.start()
-    win.resize(1100, 820)
-    win.show()
-    app.exec()
-
-
 @dataclass
 class RealtimeSmplhRuntime:
     args: argparse.Namespace
@@ -939,42 +675,43 @@ def stop_realtime_runtime(
         print(f"[REALTIME] No UDP packets received. {windows_udp_destination_hint()}", flush=True)
 
 
-def main() -> None:
-    args = parse_args()
-    runtime = create_realtime_runtime(args)
-
-    def request_stop(_signum: int, _frame: object) -> None:
-        runtime.stop_event.set()
-
-    signal.signal(signal.SIGINT, request_stop)
-    signal.signal(signal.SIGTERM, request_stop)
-
-    start_realtime_runtime(runtime)
-
-    try:
-        if args.viewer == "none":
-            run_headless(
-                args,
-                runtime.pose_queue,
-                runtime.stop_event,
-                runtime.state,
-                runtime.capture_thread,
-                runtime.retarget_thread,
-                runtime.start_s,
-            )
-        else:
-            run_pyqtgraph_viewer(
-                args,
-                runtime.retargeter,
-                runtime.pose_queue,
-                runtime.stop_event,
-                runtime.state,
-                runtime.retarget_thread,
-                runtime.start_s,
-            )
-    finally:
-        stop_realtime_runtime(runtime)
+@dataclass
+class XsensVisualData:
+    sample_counter: int
+    vertices: np.ndarray
+    right_palm_position: Optional[np.ndarray]
 
 
-if __name__ == "__main__":
-    main()
+def poll_xsens_mesh(
+    runtime: Optional[RealtimeSmplhRuntime],
+    mesh_buffer: TimelineBuffer,
+    last_seen: Dict[str, Optional[int]],
+) -> None:
+    if runtime is None:
+        return
+    with runtime.state.lock:
+        sample_counter = runtime.state.latest_vertices_sample_counter
+        host_ts = runtime.state.latest_vertices_host_perf_ts_s
+        host_wall_ts_s = runtime.state.latest_vertices_host_wall_ts_s
+        vertices = None if runtime.state.latest_vertices is None else runtime.state.latest_vertices.copy()
+        right_palm_position = (
+            None
+            if runtime.state.latest_right_palm_position is None
+            else runtime.state.latest_right_palm_position.copy()
+        )
+    if sample_counter is None or host_ts is None or vertices is None:
+        return
+    if last_seen.get("sample_counter") == sample_counter:
+        return
+    mesh_buffer.append(
+        TimelineItem(
+            host_ts=host_ts,
+            host_wall_ts_s=float("nan") if host_wall_ts_s is None else host_wall_ts_s,
+            data=XsensVisualData(
+                sample_counter=sample_counter,
+                vertices=vertices,
+                right_palm_position=right_palm_position,
+            ),
+        )
+    )
+    last_seen["sample_counter"] = sample_counter

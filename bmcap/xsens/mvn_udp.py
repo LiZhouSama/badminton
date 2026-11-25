@@ -1,6 +1,4 @@
-#!/usr/bin/env python3
-"""
-Capture and decode Xsens MVN Analyze/Animate real-time UDP packets to CSV.
+"""Capture and decode Xsens MVN Analyze/Animate real-time UDP packets to CSV.
 
 Recommended MVN Network Streamer setting for full-body + Manus/Xsens
 Metagloves capture:
@@ -28,7 +26,6 @@ import csv
 import signal
 import socket
 import struct
-import sys
 import tempfile
 import time
 from collections import Counter
@@ -36,6 +33,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+from bmcap.utils import sample_host_clock
 
 
 DEFAULT_PORT = 9763
@@ -429,13 +428,6 @@ def format_time_iso(ts: float) -> str:
     return datetime.fromtimestamp(ts).isoformat(timespec="milliseconds")
 
 
-def sample_host_clock() -> Tuple[float, float, float]:
-    perf_before = time.perf_counter()
-    wall = time.time()
-    perf_after = time.perf_counter()
-    return wall, (perf_before + perf_after) * 0.5, perf_after - perf_before
-
-
 def clock_sync_row(event: str) -> Dict[str, object]:
     wall, perf, span = sample_host_clock()
     return {
@@ -602,21 +594,6 @@ def base_detail_row(
         "sample_datagram_count": sample_datagram_count,
         "missing_datagrams": " ".join(str(i) for i in missing_datagrams),
     }
-
-
-def expected_record_bytes(message_type: str) -> Optional[int]:
-    return {
-        "01": 28,
-        "02": 32,
-        "03": 16,
-        "05": 32,
-        "20": 20,
-        "21": 40,
-        "22": 44,
-        "23": 68,
-        "24": 12,
-        "25": 12,
-    }.get(message_type)
 
 
 def payload_warning(header: MvnHeader, expected_bytes_per_item: Optional[int]) -> str:
@@ -1329,37 +1306,6 @@ def flush_all_pending(
         stats["incomplete_samples_flushed"] += 1
 
 
-def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
-    default_output = Path("output/xsens_mvn_udp") / datetime.now().strftime("%Y%m%d_%H%M%S")
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bind-ip", default="0.0.0.0", help="Local interface to bind.")
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="UDP port from MVN.")
-    parser.add_argument("--output-dir", type=Path, default=default_output)
-    parser.add_argument("--accept-from", default=None, help="Optional sender IP filter.")
-    parser.add_argument("--duration-s", type=float, default=None, help="Stop after this many seconds.")
-    parser.add_argument("--max-packets", type=int, default=None, help="Stop after this many UDP packets.")
-    parser.add_argument("--max-samples", type=int, default=None, help="Stop after this many decoded samples.")
-    parser.add_argument("--socket-buffer-bytes", type=int, default=4 * 1024 * 1024)
-    parser.add_argument("--recv-bytes", type=int, default=65535)
-    parser.add_argument("--pending-timeout-s", type=float, default=1.0)
-    parser.add_argument("--flush-every", type=int, default=100)
-    parser.add_argument("--print-every", type=int, default=100)
-    parser.add_argument(
-        "--clock-sync-interval-s",
-        type=float,
-        default=5.0,
-        help="Write host wall/perf clock calibration samples at this interval; <=0 disables periodic samples.",
-    )
-    parser.add_argument(
-        "--segment-id-base",
-        choices=["auto", "zero", "one"],
-        default="auto",
-        help="Override segment id interpretation if your MVN version differs.",
-    )
-    parser.add_argument("--self-test", action="store_true", help="Run a synthetic parser smoke test.")
-    return parser.parse_args(argv)
-
-
 def open_udp_socket(args: argparse.Namespace) -> socket.socket:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1635,16 +1581,3 @@ def run_self_test() -> None:
         if rows[-1]["item_kind"] != "left_finger":
             raise AssertionError(f"expected split item left_finger, got {rows[-1]['item_kind']}")
     print("[MVN] self-test passed")
-
-
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = parse_args(argv)
-    if args.self_test:
-        run_self_test()
-        return 0
-    capture(args)
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

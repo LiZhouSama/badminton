@@ -1,45 +1,19 @@
-#!/usr/bin/env python3
-"""
-Visualize a SMPL-H .pt file produced by xsens_mvn_csv_to_smplh.py.
-"""
+"""Offline SMPL-H sequence playback in aitviewer."""
 
 from __future__ import annotations
 
-import argparse
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
 
-
-DEFAULT_BODY_MODEL = Path("../../datasets/smpl_models/smplh/neutral/model.npz")
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pt", type=Path, default=Path("output/xsens_mvn_udp/test03_smplh.pt"))
-    parser.add_argument("--body-model", type=Path, default=None)
-    parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="cuda")
-    parser.add_argument("--batch-size", type=int, default=256)
-    parser.add_argument("--max-frames", type=int, default=None)
-    parser.add_argument("--frame-stride", type=int, default=1)
-    parser.add_argument("--show-debug-points", action="store_true")
-    parser.add_argument("--dry-run", action="store_true", help="Build meshes but do not open the viewer.")
-    return parser.parse_args()
-
-
-def select_device(device_arg: str) -> torch.device:
-    if device_arg == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if device_arg == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA was requested but is not available.")
-    return torch.device(device_arg)
+from bmcap.paths import DEFAULT_BODY_MODEL
 
 
 def load_body_model(body_model_path: Path, num_betas: int, device: torch.device):
     from human_body_prior.body_model.body_model import BodyModel
-    from xsens_mvn_csv_to_smplh import instantiate_body_model
+    from bmcap.smplh import instantiate_body_model
 
     if not body_model_path.exists():
         raise FileNotFoundError(f"SMPL-H body model not found: {body_model_path}")
@@ -155,7 +129,7 @@ def forward_vertices(
     device: torch.device,
     batch_size: int,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    from xsens_mvn_csv_to_smplh import body_model_output_tensor, call_body_model
+    from bmcap.smplh import body_model_output_tensor, call_body_model
 
     pose_body = data["pose_body"]
     pose_hand = data["pose_hand"]
@@ -198,25 +172,3 @@ def visualize(
 
         viewer.scene.add(PointClouds(joints[:, :52], name="SMPL-H joints"))
     viewer.run()
-
-
-def main() -> None:
-    args = parse_args()
-    device = select_device(args.device)
-    data = load_smplh_pt(args.pt)
-    data = slice_sequence(data, frame_stride=args.frame_stride, max_frames=args.max_frames)
-    body_model_path = resolve_body_model_path(data, args.body_model)
-    body_model = load_body_model(body_model_path, int(data["betas"].shape[-1]), device)
-    vertices, joints = forward_vertices(body_model, data, device, args.batch_size)
-    faces = body_model.f.detach().cpu().numpy().astype(np.int32)
-
-    print(f"[LOAD] {args.pt}")
-    print(f"[DATA] frames={data['root_orient'].shape[0]} pose_body={tuple(data['pose_body'].shape)} pose_hand={tuple(data['pose_hand'].shape)}")
-    print(f"[MESH] vertices={vertices.shape} joints={joints.shape} faces={faces.shape}")
-    if args.dry_run:
-        return
-    visualize(vertices, joints, faces, show_debug_points=args.show_debug_points)
-
-
-if __name__ == "__main__":
-    main()

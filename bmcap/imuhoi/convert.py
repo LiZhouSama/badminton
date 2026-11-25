@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Convert recorded Xsens + TB100 sequences to the IMUHOI sequence format.
 
 The realtime recordings contain one physical TB100 IMU on the racket and an
@@ -12,14 +11,14 @@ The output is one IMUHOI-compatible sequence PT per realtime recording:
     output/imuhoi_realtime/20260730_201248.pt
 
 Object translation is not directly measured by the available sensors.  The
-default ``right_palm`` mode follows the Xsens right-palm anchor while the
-pressure mat reports contact, and holds the last position otherwise.  This is
-an explicit approximation for initialization/visualization, not ground truth.
+default ``imu_integrated`` mode double-integrates the TB100 acceleration at its
+native timestamps; ``right_palm`` follows the Xsens right-palm anchor while the
+pressure mat reports contact and holds the last position otherwise.  Both are
+approximations for initialization/visualization, not ground truth.
 """
 
 from __future__ import annotations
 
-import argparse
 import csv
 import sys
 from pathlib import Path
@@ -29,11 +28,10 @@ import numpy as np
 import torch
 from scipy.spatial.transform import Rotation, Slerp
 
+from bmcap.smplh import instantiate_body_model
+from bmcap.utils import select_device
 
-PROJECT_ROOT = Path(__file__).resolve().parent
-DEFAULT_BODY_MODEL = PROJECT_ROOT.parents[1] / "datasets/smpl_models/smplh/neutral/model.npz"
-DEFAULT_IMUHOI_ROOT = PROJECT_ROOT.parent / "IMUHOI"
-DEFAULT_OBJECT_MESH = PROJECT_ROOT / "obj/badminton_racket/Racket.obj"
+
 DEFAULT_SEQUENCES = (
     "20260730_201248",
     "20260730_202329",
@@ -47,7 +45,7 @@ PRESSURE_TIMEOUT_S = 0.5
 PRESSURE_THRESHOLD_G = 100.0
 
 # Exact initial racket-to-human rotation from
-# run_dual_sensor_sage.build_racket_init_to_human_rot(): +90 degrees about
+# bmcap.racket_mesh.build_racket_init_to_human_rot(): +90 degrees about
 # the SMPL Y-up axis.  The realtime CSV is already expressed in this human
 # frame; keeping the constant here also lets us remove tiny first-frame drift
 # without discarding the intended racket mounting orientation.
@@ -473,7 +471,7 @@ def _pressure_active(
 
 
 def _right_palm_position(joints: np.ndarray) -> np.ndarray:
-    # Same stable anchor used by capture_xsens_mvn_smplh_realtime.py.
+    # Same stable anchor used by bmcap.xsens.realtime.RealtimeSmplhRetargeter.
     return joints[:, [21, 37, 40, 43, 46], :].mean(axis=1).astype(np.float32)
 
 
@@ -761,115 +759,76 @@ def convert_sequence(
     )
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--sequence",
-        nargs="+",
-        default=list(DEFAULT_SEQUENCES),
-        help="Realtime sequence directory names under --input-root.",
-    )
-    parser.add_argument("--input-root", type=Path, default=PROJECT_ROOT / "output/realtime_timeline_sync")
-    parser.add_argument("--output-dir", type=Path, default=PROJECT_ROOT / "output/imuhoi_realtime")
-    parser.add_argument("--body-model", type=Path, default=DEFAULT_BODY_MODEL)
-    parser.add_argument("--imuhoi-root", type=Path, default=DEFAULT_IMUHOI_ROOT)
-    parser.add_argument("--object-mesh", type=Path, default=DEFAULT_OBJECT_MESH)
-    parser.add_argument("--object-points", type=int, default=256)
-    parser.add_argument("--device", choices=("cpu", "cuda", "auto"), default="cpu")
-    parser.add_argument("--batch-size", type=int, default=512)
-    parser.add_argument("--target-fps", type=float, default=TARGET_FPS)
-    parser.add_argument("--pressure-threshold-g", type=float, default=PRESSURE_THRESHOLD_G)
-    parser.add_argument("--pressure-timeout-s", type=float, default=PRESSURE_TIMEOUT_S)
-    parser.add_argument(
-        "--object-gravity-calibration-s",
-        type=float,
-        default=OBJECT_GRAVITY_CALIBRATION_S,
-        help="Initial stationary TB100 interval used to estimate gravity/bias.",
-    )
-    parser.add_argument(
-        "--object-position-mode",
-        choices=("imu_integrated", "right_palm", "constant", "zero"),
-        default="imu_integrated",
-        help="Object translation source; imu_integrated uses native-rate TB100 acceleration.",
-    )
-    parser.add_argument(
-        "--object-initial-position",
-        type=float,
-        nargs=3,
-        default=DEFAULT_OBJECT_INITIAL_POSITION.tolist(),
-        metavar=("X", "Y", "Z"),
-    )
-    return parser.parse_args()
+def convert_sequences(
+    sequences: Sequence[str],
+    input_root: Path,
+    output_dir: Path,
+    body_model_path: Path,
+    imuhoi_root: Path,
+    object_mesh: Path,
+    object_points: int = 256,
+    device: str = "cpu",
+    batch_size: int = 512,
+    target_fps: float = TARGET_FPS,
+    pressure_threshold_g: float = PRESSURE_THRESHOLD_G,
+    pressure_timeout_s: float = PRESSURE_TIMEOUT_S,
+    object_gravity_calibration_s: float = OBJECT_GRAVITY_CALIBRATION_S,
+    object_position_mode: str = "imu_integrated",
+    object_initial_position: Sequence[float] = tuple(DEFAULT_OBJECT_INITIAL_POSITION.tolist()),
+) -> List[Path]:
+    """Convert realtime recordings ``<input_root>/<sequence>/`` to ``<output_dir>/<sequence>.pt``."""
+    if target_fps <= 0.0:
+        raise ValueError("target_fps must be positive")
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+    if object_gravity_calibration_s <= 0.0:
+        raise ValueError("object_gravity_calibration_s must be positive")
+    if not imuhoi_root.exists():
+        raise FileNotFoundError(f"IMUHOI repository not found: {imuhoi_root}")
+    if not body_model_path.exists():
+        raise FileNotFoundError(f"SMPL-H body model not found: {body_model_path}")
 
-
-def main() -> None:
-    args = parse_args()
-    if args.target_fps <= 0.0:
-        raise SystemExit("--target-fps must be positive")
-    if args.batch_size <= 0:
-        raise SystemExit("--batch-size must be positive")
-    if args.object_gravity_calibration_s <= 0.0:
-        raise SystemExit("--object-gravity-calibration-s must be positive")
-    if not args.imuhoi_root.exists():
-        raise FileNotFoundError(f"IMUHOI repository not found: {args.imuhoi_root}")
-    if not args.body_model.exists():
-        raise FileNotFoundError(f"SMPL-H body model not found: {args.body_model}")
-
-    imuhoi_fps, sensor_pos_indices, sensor_rot_indices, build_human_imu = _import_imuhoi_helpers(
-        args.imuhoi_root
-    )
-    if not np.isclose(args.target_fps, imuhoi_fps):
-        raise SystemExit(
-            f"--target-fps must match IMUHOI FRAME_RATE ({imuhoi_fps:g}); "
-            f"got {args.target_fps:g}."
-        )
-    device = torch.device(
-        "cuda" if args.device == "auto" and torch.cuda.is_available() else args.device
-    )
-    if args.device == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA requested but unavailable.")
-    print(f"[CONFIG] device={device} target_fps={args.target_fps} imuhoi_fps={imuhoi_fps}")
-    print(f"[CONFIG] body_model={args.body_model}")
+    imuhoi_fps, sensor_pos_indices, sensor_rot_indices, build_human_imu = _import_imuhoi_helpers(imuhoi_root)
+    if not np.isclose(target_fps, imuhoi_fps):
+        raise ValueError(f"target_fps must match IMUHOI FRAME_RATE ({imuhoi_fps:g}); got {target_fps:g}.")
+    torch_device = select_device(device)
+    print(f"[CONFIG] device={torch_device} target_fps={target_fps} imuhoi_fps={imuhoi_fps}")
+    print(f"[CONFIG] body_model={body_model_path}")
     print(f"[CONFIG] sensor_pos_indices={sensor_pos_indices} sensor_rot_indices={sensor_rot_indices}")
 
     from human_body_prior.body_model.body_model import BodyModel
-    from xsens_mvn_csv_to_smplh import instantiate_body_model
 
-    model = instantiate_body_model(BodyModel, args.body_model, 16).to(device).eval()
+    model = instantiate_body_model(BodyModel, body_model_path, 16).to(torch_device).eval()
     for parameter in model.parameters():
         parameter.requires_grad_(False)
 
-    object_points, object_mesh_scale, object_mesh_path = _load_object_points(
-        args.object_mesh,
-        max(1, args.object_points),
-    )
-    for sequence_name in args.sequence:
-        source_dir = args.input_root / sequence_name
+    object_point_cloud, object_mesh_scale, object_mesh_path = _load_object_points(object_mesh, max(1, object_points))
+    outputs = []
+    for sequence_name in sequences:
+        source_dir = input_root / sequence_name
         if not source_dir.exists():
             raise FileNotFoundError(f"Realtime sequence directory not found: {source_dir}")
-        output_path = args.output_dir / f"{sequence_name}.pt"
+        output_path = output_dir / f"{sequence_name}.pt"
         convert_sequence(
             source_dir=source_dir,
             output_path=output_path,
             body_model=model,
-            body_model_path=args.body_model,
-            device=device,
-            batch_size=args.batch_size,
-            target_fps=args.target_fps,
+            body_model_path=body_model_path,
+            device=torch_device,
+            batch_size=batch_size,
+            target_fps=target_fps,
             imuhoi_fps=imuhoi_fps,
-            pressure_threshold_g=args.pressure_threshold_g,
-            pressure_timeout_s=args.pressure_timeout_s,
-            object_gravity_calibration_s=args.object_gravity_calibration_s,
-            object_position_mode=args.object_position_mode,
-            object_initial_position=args.object_initial_position,
-            object_points=object_points,
+            pressure_threshold_g=pressure_threshold_g,
+            pressure_timeout_s=pressure_timeout_s,
+            object_gravity_calibration_s=object_gravity_calibration_s,
+            object_position_mode=object_position_mode,
+            object_initial_position=object_initial_position,
+            object_points=object_point_cloud,
             object_mesh_path=object_mesh_path,
             object_mesh_scale=object_mesh_scale,
             sensor_pos_indices=sensor_pos_indices,
             sensor_rot_indices=sensor_rot_indices,
             build_human_imu=build_human_imu,
         )
-
-
-if __name__ == "__main__":
-    main()
+        outputs.append(output_path)
+    return outputs

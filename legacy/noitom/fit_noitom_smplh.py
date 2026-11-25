@@ -17,7 +17,7 @@ This script follows that definition:
 from __future__ import annotations
 
 import argparse
-import math
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -26,6 +26,16 @@ import numpy as np
 import pandas as pd
 import torch
 from scipy.spatial.transform import Rotation, Slerp
+
+# Loaded by path from IMUHOI (demo_badmin.py, test/noitom_smpl_retarget_diagnostics.py),
+# so make the repository root importable before pulling in bmcap.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from bmcap.paths import DEFAULT_BODY_MODEL, DEFAULT_RACKET_OBJ, OUTPUT_ROOT  # noqa: E402
+from bmcap.racket_mesh import ObjMesh, load_prepare_racket_mesh  # noqa: E402,F401  (re-exported for IMUHOI)
+from bmcap.rotations import quat_wxyz_to_rotmat, rotate_points  # noqa: E402,F401  (quat re-exported for IMUHOI)
 
 
 SMPL24_NAMES = [
@@ -87,8 +97,6 @@ SMPL24_PARENTS = np.array(
 
 BODY22_NAMES = SMPL24_NAMES[:22]
 _IGNORED_INDICES: List[int] = []
-DEFAULT_BM_PATH = Path("/mnt/d/a_WORK/Projects/PhD/datasets/smpl_models/smplh/neutral/model.npz")
-DEFAULT_RACKET_OBJ = Path("obj/badminton_racket/Racket.obj")
 PRESSURE_COLUMNS = [f"p_{i}" for i in range(256)]
 # The saved smpl24 array's right_hand entry is not a stable palm anchor in this
 # pipeline; right_wrist is the reliable right-side hand attachment point.
@@ -126,15 +134,6 @@ SMPL24_TO_NOITOM_GLOBAL = {
 
 
 @dataclass
-class ObjMesh:
-    vertices: np.ndarray
-    faces: np.ndarray
-    texcoords: Optional[np.ndarray] = None
-    texture_path: Optional[Path] = None
-    vertex_colors: Optional[np.ndarray] = None
-
-
-@dataclass
 class SyncSequence:
     imu_host_ts: np.ndarray
     rotmats: np.ndarray
@@ -143,10 +142,10 @@ class SyncSequence:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--csv-path", type=Path, default=Path("noitom_badmin/output_noitom_csv/take006_chr02.csv"))
-    parser.add_argument("--output-dir", type=Path, default=Path("output/noitom_smplh_global_bonequat"))
-    parser.add_argument("--sync-path", type=Path, default="output/20260428_001800/sync.csv", help="Optional sync.csv from run_dual_sensor_sage.py.")
-    parser.add_argument("--bm-path", type=Path, default=DEFAULT_BM_PATH)
+    parser.add_argument("--csv-path", type=Path, default=OUTPUT_ROOT / "noitom_badmin/output_noitom_csv/take006_chr02.csv")
+    parser.add_argument("--output-dir", type=Path, default=OUTPUT_ROOT / "noitom_tests/noitom_smplh_global_bonequat")
+    parser.add_argument("--sync-path", type=Path, default=None, help="Optional racket sync.csv (dual_sensor/sync.csv).")
+    parser.add_argument("--bm-path", type=Path, default=DEFAULT_BODY_MODEL)
     parser.add_argument("--max-frames", type=int, default=None)
     parser.add_argument("--frame-stride", type=int, default=1)
     parser.add_argument("--device", type=str, default="cuda", help="auto/cpu/cuda")
@@ -225,346 +224,6 @@ def subsample_data(
         bone_quats = {name: value[:max_frames] for name, value in bone_quats.items()}
 
     return frame_no, positions, bone_quats
-
-
-def quat_wxyz_to_rotmat(quat_wxyz: Tuple[float, float, float, float]) -> np.ndarray:
-    w, x, y, z = quat_wxyz
-    n = float(np.sqrt(w * w + x * x + y * y + z * z))
-    if n < 1e-12:
-        return np.eye(3, dtype=np.float32)
-    w, x, y, z = w / n, x / n, y / n, z / n
-    xx, yy, zz = x * x, y * y, z * z
-    xy, xz, yz = x * y, x * z, y * z
-    wx, wy, wz = w * x, w * y, w * z
-    return np.array(
-        [
-            [1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)],
-            [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)],
-            [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)],
-        ],
-        dtype=np.float32,
-    )
-
-
-def rotate_points(points: np.ndarray, rot: np.ndarray) -> np.ndarray:
-    return (rot @ points.T).T.astype(np.float32, copy=False)
-
-
-def euler_deg_to_rotmat(roll_deg: float, pitch_deg: float, yaw_deg: float) -> np.ndarray:
-    rx = math.radians(roll_deg)
-    ry = math.radians(pitch_deg)
-    rz = math.radians(yaw_deg)
-    cx, sx = math.cos(rx), math.sin(rx)
-    cy, sy = math.cos(ry), math.sin(ry)
-    cz, sz = math.cos(rz), math.sin(rz)
-
-    rot_x = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=np.float32)
-    rot_y = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float32)
-    rot_z = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
-    return (rot_z @ rot_y @ rot_x).astype(np.float32)
-
-
-def safe_normalize(v: np.ndarray, fallback: np.ndarray) -> np.ndarray:
-    n = float(np.linalg.norm(v))
-    if n < 1e-8:
-        return fallback.astype(np.float32)
-    return (v / n).astype(np.float32)
-
-
-def parse_obj_index(index_text: str, n_items: int) -> int:
-    idx = int(index_text)
-    if idx > 0:
-        idx -= 1
-    elif idx < 0:
-        idx = n_items + idx
-    else:
-        raise ValueError("OBJ indices are 1-based.")
-    return idx
-
-
-def parse_obj_face_token(token: str, n_vertices: int, n_texcoords: int) -> Tuple[int, int]:
-    parts = token.split("/")
-    if len(parts) == 0 or parts[0] == "":
-        raise ValueError("invalid face token")
-
-    v_idx = parse_obj_index(parts[0], n_vertices)
-    vt_idx = -1
-    if len(parts) >= 2 and parts[1] != "":
-        vt_idx = parse_obj_index(parts[1], n_texcoords)
-    return v_idx, vt_idx
-
-
-def parse_obj_mtllib_entries(line_rest: str) -> List[str]:
-    rest = line_rest.strip()
-    if not rest:
-        return []
-    entries = [rest]
-    for token in rest.split():
-        if token not in entries:
-            entries.append(token)
-    return entries
-
-
-def resolve_mtl_texture(obj_path: Path, mtllib_entries: List[str]) -> Optional[Path]:
-    obj_dir = obj_path.parent
-    for entry in mtllib_entries:
-        mtl_path = (obj_dir / entry).resolve()
-        if not mtl_path.exists():
-            continue
-        try:
-            with mtl_path.open("r", encoding="utf-8", errors="ignore") as fp:
-                for raw in fp:
-                    line = raw.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    if not line.lower().startswith("map_kd "):
-                        continue
-                    tex_rel = line.split(None, 1)[1].strip().strip('"').strip("'")
-                    cand = (mtl_path.parent / tex_rel).resolve()
-                    if cand.exists():
-                        return cand
-                    tail = tex_rel.split()[-1]
-                    cand_tail = (mtl_path.parent / tail).resolve()
-                    if cand_tail.exists():
-                        return cand_tail
-        except Exception:
-            continue
-
-    tex_dir = obj_dir / "Textures"
-    if tex_dir.exists():
-        images: List[Path] = []
-        for pattern in ("*.png", "*.jpg", "*.jpeg", "*.PNG", "*.JPG", "*.JPEG"):
-            images.extend(sorted(tex_dir.glob(pattern)))
-        if images:
-            def texture_rank(p: Path) -> Tuple[int, int, str]:
-                name = p.name.lower()
-                uv_score = 0
-                if "uv" in name:
-                    uv_score += 3
-                if "texture" in name:
-                    uv_score += 2
-                if "handle" in name:
-                    uv_score -= 1
-                return (-uv_score, len(name), name)
-
-            images.sort(key=texture_rank)
-            return images[0].resolve()
-    return None
-
-
-def load_obj_mesh(path: Path) -> ObjMesh:
-    raw_vertices: List[Tuple[float, float, float]] = []
-    raw_texcoords: List[Tuple[float, float]] = []
-    out_vertices: List[Tuple[float, float, float]] = []
-    out_texcoords: List[Tuple[float, float]] = []
-    faces: List[Tuple[int, int, int]] = []
-    vt_used_any = False
-    remap: dict = {}
-    mtllib_entries: List[str] = []
-
-    with path.open("r", encoding="utf-8", errors="ignore") as fp:
-        for raw in fp:
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("mtllib "):
-                mtllib_entries.extend(parse_obj_mtllib_entries(line.split(None, 1)[1]))
-                continue
-            if line.startswith("v "):
-                parts = line.split()
-                if len(parts) >= 4:
-                    raw_vertices.append((float(parts[1]), float(parts[2]), float(parts[3])))
-                continue
-            if line.startswith("vt "):
-                parts = line.split()
-                if len(parts) >= 3:
-                    raw_texcoords.append((float(parts[1]), float(parts[2])))
-                continue
-            if not line.startswith("f "):
-                continue
-
-            parts = line.split()[1:]
-            if len(parts) < 3:
-                continue
-            corner_indices: List[int] = []
-            for token in parts:
-                try:
-                    v_idx, vt_idx = parse_obj_face_token(token, len(raw_vertices), len(raw_texcoords))
-                except Exception:
-                    continue
-                if not (0 <= v_idx < len(raw_vertices)):
-                    continue
-                if not (0 <= vt_idx < len(raw_texcoords)):
-                    vt_idx = -1
-                if vt_idx >= 0:
-                    vt_used_any = True
-
-                key = (v_idx, vt_idx)
-                idx = remap.get(key)
-                if idx is None:
-                    idx = len(out_vertices)
-                    remap[key] = idx
-                    out_vertices.append(raw_vertices[v_idx])
-                    if vt_idx >= 0:
-                        out_texcoords.append(raw_texcoords[vt_idx])
-                    else:
-                        out_texcoords.append((0.0, 0.0))
-                corner_indices.append(idx)
-            if len(corner_indices) < 3:
-                continue
-            root = corner_indices[0]
-            for i in range(1, len(corner_indices) - 1):
-                faces.append((root, corner_indices[i], corner_indices[i + 1]))
-
-    if not out_vertices or not faces:
-        raise RuntimeError(f"Invalid OBJ mesh: {path}")
-
-    texture_path = resolve_mtl_texture(path, mtllib_entries)
-    texcoords = np.asarray(out_texcoords, dtype=np.float32) if vt_used_any else None
-    return ObjMesh(
-        vertices=np.asarray(out_vertices, dtype=np.float32),
-        faces=np.asarray(faces, dtype=np.int32),
-        texcoords=texcoords,
-        texture_path=texture_path,
-    )
-
-
-def decimate_faces_stride(faces: np.ndarray, budget: int) -> np.ndarray:
-    if budget <= 0 or faces.shape[0] <= budget:
-        return faces
-    stride = int(math.ceil(faces.shape[0] / budget))
-    return faces[::stride].astype(np.int32, copy=False)
-
-
-def compact_mesh(
-    vertices: np.ndarray,
-    faces: np.ndarray,
-    texcoords: Optional[np.ndarray] = None,
-    texture_path: Optional[Path] = None,
-    vertex_colors: Optional[np.ndarray] = None,
-) -> ObjMesh:
-    used = np.unique(faces.reshape(-1))
-    remap = np.full(vertices.shape[0], -1, dtype=np.int32)
-    remap[used] = np.arange(used.size, dtype=np.int32)
-    return ObjMesh(
-        vertices=vertices[used].astype(np.float32, copy=False),
-        faces=remap[faces].astype(np.int32, copy=False),
-        texcoords=texcoords[used].astype(np.float32, copy=False) if texcoords is not None else None,
-        texture_path=texture_path,
-        vertex_colors=vertex_colors[used].astype(np.float32, copy=False) if vertex_colors is not None else None,
-    )
-
-
-def cross_section_spread(points: np.ndarray, axis_idx: int) -> float:
-    if points.shape[0] < 8:
-        return float("inf")
-    ctr = points.mean(axis=0)
-    centered = points - ctr[None, :]
-    centered[:, axis_idx] = 0.0
-    rad = np.linalg.norm(centered, axis=1)
-    return float(np.mean(rad))
-
-
-def auto_align_racket_vertices(vertices: np.ndarray) -> np.ndarray:
-    bbox_min = np.min(vertices, axis=0)
-    bbox_max = np.max(vertices, axis=0)
-    ext = bbox_max - bbox_min
-    axis_idx = int(np.argmax(ext))
-
-    axis_vals = vertices[:, axis_idx]
-    axis_min = float(np.min(axis_vals))
-    axis_max = float(np.max(axis_vals))
-    axis_span = max(1e-6, axis_max - axis_min)
-    edge_ratio = 0.08
-    low_thr = axis_min + edge_ratio * axis_span
-    high_thr = axis_max - edge_ratio * axis_span
-    low_pts = vertices[axis_vals <= low_thr]
-    high_pts = vertices[axis_vals >= high_thr]
-    if (low_pts.shape[0] < 32) or (high_pts.shape[0] < 32):
-        edge_ratio = 0.12
-        low_thr = axis_min + edge_ratio * axis_span
-        high_thr = axis_max - edge_ratio * axis_span
-        low_pts = vertices[axis_vals <= low_thr]
-        high_pts = vertices[axis_vals >= high_thr]
-    if (low_pts.shape[0] < 8) or (high_pts.shape[0] < 8):
-        low_thr = float(np.percentile(axis_vals, 5))
-        high_thr = float(np.percentile(axis_vals, 95))
-        low_pts = vertices[axis_vals <= low_thr]
-        high_pts = vertices[axis_vals >= high_thr]
-
-    low_spread = cross_section_spread(low_pts, axis_idx)
-    high_spread = cross_section_spread(high_pts, axis_idx)
-    butt_pts = low_pts if low_spread <= high_spread else high_pts
-    head_pts = high_pts if low_spread <= high_spread else low_pts
-
-    butt_center = butt_pts.mean(axis=0)
-    head_center = head_pts.mean(axis=0)
-    centered = vertices - butt_center[None, :]
-
-    z_model = safe_normalize(head_center - butt_center, fallback=np.array([1.0, 0.0, 0.0], dtype=np.float32))
-
-    cov = np.cov(centered.T)
-    eigvals, eigvecs = np.linalg.eigh(cov)
-    y_model = eigvecs[:, int(np.argmin(eigvals))].astype(np.float32)
-    y_model = y_model - float(np.dot(y_model, z_model)) * z_model
-    y_model = safe_normalize(y_model, fallback=np.array([0.0, 1.0, 0.0], dtype=np.float32))
-    x_model = safe_normalize(np.cross(y_model, z_model), fallback=np.array([0.0, 0.0, 1.0], dtype=np.float32))
-    y_model = safe_normalize(np.cross(z_model, x_model), fallback=np.array([0.0, 1.0, 0.0], dtype=np.float32))
-
-    model_basis = np.column_stack([x_model, y_model, z_model]).astype(np.float32)
-    desired_x = np.array([-1.0, 0.0, 0.0], dtype=np.float32)
-    desired_y = np.array([0.0, 1.0, 0.0], dtype=np.float32)
-    desired_z = np.array([0.0, 0.0, -1.0], dtype=np.float32)
-    desired_basis = np.column_stack([desired_x, desired_y, desired_z]).astype(np.float32)
-
-    rot = desired_basis @ model_basis.T
-    return (rot @ centered.T).T.astype(np.float32)
-
-
-def estimate_handle_center(vertices: np.ndarray) -> np.ndarray:
-    z = vertices[:, 2]
-    z_min = float(np.min(z))
-    z_max = float(np.max(z))
-    z_span = max(1e-6, z_max - z_min)
-
-    butt_slice = z >= (z_max - 0.10 * z_span)
-    if int(np.count_nonzero(butt_slice)) < 100:
-        butt_slice = z >= (z_max - 0.18 * z_span)
-    if int(np.count_nonzero(butt_slice)) < 20:
-        butt_slice = np.ones(vertices.shape[0], dtype=bool)
-    butt_pts = vertices[butt_slice]
-    center_xy = np.mean(butt_pts[:, :2], axis=0).astype(np.float32)
-
-    handle_depth = min(0.09, 0.18 * z_span)
-    handle_center_z = z_max - handle_depth
-    return np.array([center_xy[0], center_xy[1], handle_center_z], dtype=np.float32)
-
-
-def load_prepare_racket_mesh(
-    obj_path: Path,
-    face_budget: int,
-    align_roll: float,
-    align_pitch: float,
-    align_yaw: float,
-) -> ObjMesh:
-    mesh = load_obj_mesh(obj_path)
-    vertices_m = mesh.vertices * 0.01
-    aligned = auto_align_racket_vertices(vertices_m)
-    handle_center = estimate_handle_center(aligned)
-    aligned = aligned - handle_center[None, :]
-    manual_rot = euler_deg_to_rotmat(align_roll, align_pitch, align_yaw)
-    aligned = rotate_points(aligned, manual_rot)
-    if mesh.texcoords is not None:
-        faces = mesh.faces
-    else:
-        faces = decimate_faces_stride(mesh.faces, face_budget)
-    return compact_mesh(aligned, faces, texcoords=mesh.texcoords, texture_path=mesh.texture_path)
-
-
-def has_contact_change(current_frame: np.ndarray, prev_frame: np.ndarray) -> bool:
-    delta_max = abs(float(np.max(current_frame)) - float(np.max(prev_frame)))
-    delta_sum = abs(float(np.sum(current_frame)) - float(np.sum(prev_frame)))
-    return delta_max > 3.0 or delta_sum > 30.0
 
 
 def read_sync_csv(sync_path: Path) -> SyncSequence:

@@ -10,3 +10,6 @@ __pycache__/
 *.uni
 *.npz
 *.mvn
+# local tool state
+imgui.ini
+.claude/settings.local.json
