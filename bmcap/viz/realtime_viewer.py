@@ -325,7 +325,14 @@ class XsensBodyView:
             # positions attached until contact ends.
             self.racket_position_smpl = right_palm_position.copy()
         imu_frame: CorrectedImuFrame = imu_item.data
-        self.racket.set_pose(SMPL_TO_VIEW @ imu_frame.rot_human, SMPL_TO_VIEW @ self.racket_position_smpl)
+        self.place_racket(imu_frame.rot_human, self.racket_position_smpl)
+
+    def place_racket(self, rot_human: np.ndarray, position_smpl: np.ndarray) -> None:
+        """Set the racket pose directly (SMPL-H world frame); used by replay, where positions are precomputed."""
+        if self.racket is None:
+            return
+        self.racket_position_smpl = np.asarray(position_smpl, dtype=np.float32)
+        self.racket.set_pose(SMPL_TO_VIEW @ rot_human, SMPL_TO_VIEW @ self.racket_position_smpl)
 
 
 # ---------------------------------------------------------------- status text

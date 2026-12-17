@@ -13,6 +13,6 @@ PyQt5>=5.15.0
 PyOpenGL>=3.1.6
 
 # Offline tools (optional)
-# aitviewer        # scripts/view_smplh.py, manus_to_smplh.py --visualize
+# aitviewer        # scripts/view_smplh.py, manus_to_smplh.py --visualize (install with --no-deps, see README)
 # pytorch3d        # scripts/to_imuhoi.py convert / slice
 # pandas           # legacy/noitom/fit_noitom_smplh.py

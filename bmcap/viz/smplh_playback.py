@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -155,6 +156,22 @@ def forward_vertices(
     return np.concatenate(vertices, axis=0), np.concatenate(joints, axis=0)
 
 
+def use_installed_qt_window() -> None:
+    """Fall back to aitviewer's PyQt5 window when its default PyQt6 window is not installed.
+
+    aitviewer >= 1.14 defaults to PyQt6; the Windows SAGE env only ships PyQt5 on purpose
+    (PyQt6 would change pyqtgraph's Qt binding for the realtime viewers).
+    """
+    from aitviewer.configuration import CONFIG
+
+    if (
+        CONFIG.window_type == "pyqt6"
+        and importlib.util.find_spec("PyQt6") is None
+        and importlib.util.find_spec("PyQt5") is not None
+    ):
+        CONFIG.update_conf({"window_type": "pyqt5"})
+
+
 def visualize(
     vertices: np.ndarray,
     joints: np.ndarray,
@@ -164,6 +181,7 @@ def visualize(
     from aitviewer.renderables.meshes import Meshes
     from aitviewer.viewer import Viewer
 
+    use_installed_qt_window()
     viewer = Viewer()
     viewer.scene.floor.enabled = False
     viewer.scene.add(Meshes(vertices, faces, color=(0.72, 0.72, 0.72, 1.0), name="Xsens MVN -> SMPL-H"))

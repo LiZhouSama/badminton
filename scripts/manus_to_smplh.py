@@ -14,9 +14,12 @@ available with ``--retarget-source segment-rotations``.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
+# torch and numpy ship different OpenMP runtimes on Windows conda; same workaround as scripts/capture.py.
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np  # noqa: E402
